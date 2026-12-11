@@ -1,0 +1,197 @@
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CI_PROJECT_NAME: catalyst
+
+jobs:
+  linux:
+    name: ${{ matrix.config }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    container: kitware/paraview:ci-catalyst-fedora43-20260304
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - fedora43_x86_64
+          - fedora43_x86_64_replay
+          - fedora43_x86_64_mpi_replay
+          - fedora43_x86_64_extdeps_replay
+          - fedora43_x86_64_extdeps_mpi_replay
+          - fedora43_x86_64_tidy
+          - fedora43_x86_64_mpi_replay_tidy
+          - fedora43_x86_64_extdeps_mpi_replay_tidy
+          - fedora43_x86_64_asan
+          - fedora43_x86_64_ubsan
+          - fedora43_x86_64_asan_mpi_replay
+          - fedora43_x86_64_mpi_replay_ubsan
+          - fedora43_x86_64_wrappings
+          - fedora43_x86_64_replay_wrappings
+          - fedora43_x86_64_mpi_replay_wrappings
+          - fedora43_x86_64_extdeps_replay_wrappings
+          - fedora43_x86_64_extdeps_mpi_replay_wrappings
+        include:
+          - config: fedora43_aarch64
+            runner: ubuntu-24.04-arm
+            exclusions: ^t_conduit_node_set$
+    env:
+      CMAKE_CONFIGURATION: ${{ matrix.config }}
+      CTEST_EXCLUSIONS: ${{ matrix.exclusions }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          export CI_PROJECT_DIR="$GITHUB_WORKSPACE" GIT_CLONE_PATH="$GITHUB_WORKSPACE"
+          case "$CMAKE_CONFIGURATION" in
+            *extdeps*wrappings) export CMAKE_PREFIX_PATH=/opt/conduit/wrapped ;;
+            *extdeps*) export CMAKE_PREFIX_PATH=/opt/conduit/basic ;;
+          esac
+          case "$CMAKE_CONFIGURATION" in
+            *mpi*)
+              # Use the network instead of shared memory, see .gitlab/os-linux.yml.
+              export MODULES=mpi/mpich-x86_64 MPIR_CVAR_NOLOCAL=1 FI_PROVIDER='^psm3' PSM3_KASSIST_MODE=none ;;
+          esac
+          case "$CMAKE_CONFIGURATION" in
+            *_asan*) export CMAKE_BUILD_TYPE=RelWithDebInfo CTEST_MEMORYCHECK_TYPE=AddressSanitizer CTEST_MEMORYCHECK_SANITIZER_OPTIONS=detect_leaks=0 stage='memcheck' ;;
+            *_ubsan*) export CMAKE_BUILD_TYPE=RelWithDebInfo CTEST_MEMORYCHECK_TYPE=UndefinedBehaviorSanitizer stage='memcheck' ;;
+            *_tidy) export CTEST_NO_WARNINGS_ALLOWED=1 stage='build' ;;
+            *) stage='test' ;;
+          esac
+
+          .gitlab/ci/cmake.sh
+          .gitlab/ci/ninja.sh
+          export PATH=$PWD/.gitlab:$PWD/.gitlab/cmake/bin:$PATH
+          .gitlab/ci/gtest.sh
+          if [ -n "$MODULES" ]; then . /etc/profile.d/modules.sh && module load "$MODULES"; fi
+
+          ctest -VV -S .gitlab/ci/ctest_configure.cmake
+          ctest -VV -S .gitlab/ci/ctest_build.cmake
+          if [ "$stage" != build ]; then
+            ctest --output-on-failure -V -S .gitlab/ci/ctest_$stage.cmake
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.config }}
+          path: build/junit.xml
+          if-no-files-found: ignore
+          retention-days: 1
+
+  macos:
+    name: ${{ matrix.config }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: macos_arm64_replay
+            runner: macos-15
+            exclusions: ^catalyst-impl-external-conduit$
+          - config: macos_arm64_replay_wrappings
+            runner: macos-15
+            exclusions: ^catalyst-impl-external-conduit$
+          - config: macos_x86_64_replay
+            runner: macos-15-intel
+          - config: macos_x86_64_replay_wrappings
+            runner: macos-15-intel
+    env:
+      CMAKE_CONFIGURATION: ${{ matrix.config }}
+      CTEST_EXCLUSIONS: ${{ matrix.exclusions }}
+      CTEST_NO_WARNINGS_ALLOWED: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test
+        run: |
+          export CI_PROJECT_DIR="$GITHUB_WORKSPACE" GIT_CLONE_PATH="$GITHUB_WORKSPACE"
+          .gitlab/ci/cmake.sh
+          .gitlab/ci/ninja.sh
+          export PATH=$PWD/.gitlab:$PWD/.gitlab/cmake/bin:$PATH
+          .gitlab/ci/gtest.sh
+          case "$CMAKE_CONFIGURATION" in
+            *wrappings) python3 -m venv venv && . venv/bin/activate && pip install numpy ;;
+          esac
+          ctest -VV -S .gitlab/ci/ctest_configure.cmake
+          ctest -VV -S .gitlab/ci/ctest_build.cmake
+          ctest --output-on-failure -V -S .gitlab/ci/ctest_test.cmake
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.config }}
+          path: build/junit.xml
+          if-no-files-found: ignore
+          retention-days: 1
+
+  windows:
+    name: ${{ matrix.config }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: windows_vs2022_replay
+          - config: windows_vs2022_replay_wrappings
+            build_type: Release
+          - config: windows_vs2022_mpi_replay
+          - config: windows_vs2022_mpi_replay_wrappings
+            build_type: Release
+          - config: windows_vs2022_debug_mpi_replay
+            build_type: Debug
+    env:
+      CMAKE_CONFIGURATION: ${{ matrix.config }}
+      CMAKE_BUILD_TYPE: ${{ matrix.build_type }}
+      CTEST_EXCLUSIONS: ^t_conduit_node$|^catalyst-abi-nm$
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - uses: mpi4py/setup-mpi@231cbb22b6143150c89040e33af4e08f12ee5481 # v1.4.5
+        if: contains(matrix.config, 'mpi')
+        with:
+          mpi: msmpi
+      - name: Build and test
+        run: |
+          $env:CI_PROJECT_DIR = $env:GITHUB_WORKSPACE
+          $env:GIT_CLONE_PATH = $env:GITHUB_WORKSPACE
+          Invoke-Expression -Command .gitlab/ci/cmake.ps1
+          Invoke-Expression -Command .gitlab/ci/ninja.ps1
+          $pwdpath = $pwd.Path
+          $env:PATH = "$pwdpath\.gitlab;$pwdpath\.gitlab\cmake\bin;$env:PATH"
+          if ($env:CMAKE_CONFIGURATION -like "*wrappings") {
+            cmd /c "python -m venv venv && .\venv\Scripts\activate.bat && pip install numpy mpi4py"
+            . .\venv\Scripts\Activate.ps1
+          }
+          Invoke-Expression -Command .gitlab/ci/gtest.ps1
+          $env:PATH = "$pwdpath\.gitlab\gtest\bin;$env:PATH"
+          ctest -VV -S .gitlab/ci/ctest_configure.cmake
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest -VV -S .gitlab/ci/ctest_build.cmake
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --output-on-failure -V -S .gitlab/ci/ctest_test.cmake
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.config }}
+          path: build/junit.xml
+          if-no-files-found: ignore
+          retention-days: 1
